@@ -101,7 +101,11 @@ static zend_string *morcilla_summarize_arg(zval *arg)
         case IS_STRING: {
             size_t slen = Z_STRLEN_P(arg);
             if (slen > MORCILLA_MAX_ARG_LEN - 5) {
-                /* "\"<truncated>...\"" */
+                /* "\"<truncated>...\"" — also flagged out of band, because a
+                 * consumer cannot distinguish our elision marker from a literal
+                 * "..." in the argument, and a truncated argument may have
+                 * dropped exactly the substring it was looking for. */
+                MG(arg_truncated) = true;
                 size_t copy_len = MORCILLA_MAX_ARG_LEN - 5;
                 buf[0] = '"';
                 memcpy(buf + 1, Z_STRVAL_P(arg), copy_len);
@@ -124,10 +128,14 @@ static zend_string *morcilla_summarize_arg(zval *arg)
             snprintf(buf, sizeof(buf), "array(%u)", zend_hash_num_elements(Z_ARRVAL_P(arg)));
             return zend_string_init(buf, strlen(buf), 0);
 
-        case IS_OBJECT:
-            snprintf(buf, sizeof(buf), "object(%s)", ZSTR_VAL(Z_OBJCE_P(arg)->name));
+        case IS_OBJECT: {
+            int written = snprintf(buf, sizeof(buf), "object(%s)", ZSTR_VAL(Z_OBJCE_P(arg)->name));
+            if (written < 0 || (size_t)written >= sizeof(buf)) {
+                MG(arg_truncated) = true;
+            }
             buf[sizeof(buf) - 1] = '\0';
             return zend_string_init(buf, strlen(buf), 0);
+        }
 
         case IS_RESOURCE:
             return zend_string_init("resource", 8, 0);
@@ -156,6 +164,9 @@ static void morcilla_begin_handler(zend_execute_data *execute_data)
     }
 
     if (MG(call_count) >= MORCILLA_MAX_CALLS) {
+        /* Past this point the report is incomplete, so say so rather than
+         * letting it look like the call simply never happened. */
+        MG(overflow) = true;
         return;
     }
 
@@ -409,32 +420,77 @@ static zend_string *morcilla_get_server_var(const char *name, size_t name_len)
 }
 /* }}} */
 
-/* {{{ Common activation: validate key, parse targets, start output handler */
-static bool morcilla_do_activate(const char *key_val, size_t key_len,
-                                 const char *intercept_val)
+/* {{{ Copy a request-supplied token safely into a header value
+
+   The correlation id is echoed back into a response header, so it must not be
+   able to inject one. Only printable ASCII survives, and the value is capped. */
+static zend_string *morcilla_sanitize_token(const char *value, size_t len)
 {
+    if (!value || len == 0) {
+        return NULL;
+    }
+    if (len > MORCILLA_MAX_CORRELATION_LEN) {
+        len = MORCILLA_MAX_CORRELATION_LEN;
+    }
+
+    char buf[MORCILLA_MAX_CORRELATION_LEN + 1];
+    size_t out = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)value[i];
+        if (c >= 0x20 && c < 0x7F) {
+            buf[out++] = (char)c;
+        }
+    }
+    if (out == 0) {
+        return NULL;
+    }
+    return zend_string_init(buf, out, 0);
+}
+/* }}} */
+
+/* {{{ Start buffering so the result headers can be emitted on final flush */
+static void morcilla_start_output_handler(void)
+{
+    php_output_handler *handler = php_output_handler_create_internal(
+        "morcilla", sizeof("morcilla") - 1,
+        morcilla_output_handler, 0,
+        PHP_OUTPUT_HANDLER_STDFLAGS);
+    if (handler) {
+        php_output_handler_start(handler);
+    }
+}
+/* }}} */
+
+/* {{{ Common activation: validate key, parse targets, start output handler
+
+   Every outcome after the key header was seen is reported, including the
+   failures: a consumer that receives no headers at all cannot tell a rejected
+   key from an extension that is not installed. */
+static bool morcilla_do_activate(const char *key_val, size_t key_len,
+                                 const char *intercept_val,
+                                 const char *correlation_val, size_t correlation_len)
+{
+    MG(correlation) = morcilla_sanitize_token(correlation_val, correlation_len);
+
     if (!morcilla_safe_compare(key_val, key_len)) {
+        MG(status) = MORCILLA_STATUS_AUTH_FAILED;
+        morcilla_start_output_handler();
         return false;
     }
 
-    if (!intercept_val || intercept_val[0] == '\0') {
-        return false;
+    if (intercept_val && intercept_val[0] != '\0') {
+        morcilla_parse_intercept_list(intercept_val);
     }
-
-    morcilla_parse_intercept_list(intercept_val);
 
     if (zend_hash_num_elements(&MG(intercept_targets)) > 0) {
         MG(active) = true;
-        php_output_handler *handler = php_output_handler_create_internal(
-            "morcilla", sizeof("morcilla") - 1,
-            morcilla_output_handler, 0,
-            PHP_OUTPUT_HANDLER_STDFLAGS);
-        if (handler) {
-            php_output_handler_start(handler);
-        }
-        return true;
+        MG(status) = MORCILLA_STATUS_ACTIVE;
+    } else {
+        MG(status) = MORCILLA_STATUS_MISSING_INTERCEPT;
     }
-    return false;
+
+    morcilla_start_output_handler();
+    return MG(active);
 }
 /* }}} */
 
@@ -456,9 +512,14 @@ static void morcilla_try_activate(void)
     zend_string *intercept_val = morcilla_get_server_var(
         MORCILLA_HEADER_INTERCEPT, sizeof(MORCILLA_HEADER_INTERCEPT) - 1);
 
+    zend_string *correlation_val = morcilla_get_server_var(
+        MORCILLA_HEADER_CORRELATION, sizeof(MORCILLA_HEADER_CORRELATION) - 1);
+
     morcilla_do_activate(
         ZSTR_VAL(key_val), ZSTR_LEN(key_val),
-        intercept_val ? ZSTR_VAL(intercept_val) : NULL);
+        intercept_val ? ZSTR_VAL(intercept_val) : NULL,
+        correlation_val ? ZSTR_VAL(correlation_val) : NULL,
+        correlation_val ? ZSTR_LEN(correlation_val) : 0);
 }
 /* }}} */
 
@@ -470,6 +531,11 @@ PHP_RINIT_FUNCTION(morcilla)
     MG(calls) = NULL;
     MG(call_count) = 0;
     MG(call_capacity) = 0;
+    MG(status) = MORCILLA_STATUS_NONE;
+    MG(correlation) = NULL;
+    MG(overflow) = false;
+    MG(arg_truncated) = false;
+    MG(result_truncated) = false;
     zend_hash_init(&MG(intercept_targets), 8, NULL, NULL, 0);
 
     /* No API key configured: nothing to do */
@@ -495,11 +561,19 @@ PHP_RINIT_FUNCTION(morcilla)
         char *intercept_header = sapi_getenv(
             MORCILLA_HEADER_INTERCEPT, sizeof(MORCILLA_HEADER_INTERCEPT) - 1);
 
-        morcilla_do_activate(key_header, strlen(key_header), intercept_header);
+        char *correlation_header = sapi_getenv(
+            MORCILLA_HEADER_CORRELATION, sizeof(MORCILLA_HEADER_CORRELATION) - 1);
+
+        morcilla_do_activate(
+            key_header, strlen(key_header), intercept_header,
+            correlation_header, correlation_header ? strlen(correlation_header) : 0);
 
         efree(key_header);
         if (intercept_header) {
             efree(intercept_header);
+        }
+        if (correlation_header) {
+            efree(correlation_header);
         }
         return SUCCESS;
     }
@@ -513,18 +587,11 @@ PHP_RINIT_FUNCTION(morcilla)
 }
 /* }}} */
 
-/* {{{ Emit result: build JSON, base64-encode, set response header */
-static void morcilla_emit_result(void)
+/* {{{ Set a single response header */
+static void morcilla_send_header(const char *name, const char *value)
 {
-    if (!MG(active) || MG(call_count) == 0) {
-        return;
-    }
-
-    zend_string *json = morcilla_build_json();
-    zend_string *b64 = php_base64_encode_str(json);
-
     char *header_line;
-    size_t header_len = spprintf(&header_line, 0, MORCILLA_RESULT_HEADER ": %s", ZSTR_VAL(b64));
+    size_t header_len = spprintf(&header_line, 0, "%s: %s", name, value);
 
     sapi_header_line ctr = {0};
     ctr.line = header_line;
@@ -532,8 +599,68 @@ static void morcilla_emit_result(void)
     sapi_header_op(SAPI_HEADER_REPLACE, &ctr);
 
     efree(header_line);
-    zend_string_release(b64);
-    zend_string_release(json);
+}
+/* }}} */
+
+/* {{{ Status label for the current request */
+static const char *morcilla_status_label(void)
+{
+    switch (MG(status)) {
+        case MORCILLA_STATUS_AUTH_FAILED:
+            return "auth_failed";
+        case MORCILLA_STATUS_MISSING_INTERCEPT:
+            return "missing_intercept";
+        case MORCILLA_STATUS_ACTIVE:
+            /* Zero hits is an observation, not an absent oracle. */
+            return MG(call_count) > 0 ? "active_hits" : "active_no_hits";
+        default:
+            return NULL;
+    }
+}
+/* }}} */
+
+/* {{{ Emit the intercept report and its metadata headers
+
+   Emitted whenever the request carried a morcilla key, including on failure:
+   the consumer has to be able to distinguish "observed nothing" from
+   "never observed", and a missing header set cannot express that. */
+static void morcilla_emit_result(void)
+{
+    const char *status = morcilla_status_label();
+    if (!status) {
+        return;
+    }
+
+    if (MG(active)) {
+        zend_string *json = morcilla_build_json();
+        zend_string *b64 = php_base64_encode_str(json);
+
+        if (ZSTR_LEN(b64) > MORCILLA_MAX_RESULT_B64) {
+            /* Emitting it would risk the server dropping the header, which is
+             * indistinguishable from having found nothing. Drop it here and
+             * say so instead. */
+            MG(result_truncated) = true;
+        } else {
+            morcilla_send_header(MORCILLA_RESULT_HEADER, ZSTR_VAL(b64));
+        }
+
+        zend_string_release(b64);
+        zend_string_release(json);
+    }
+
+    morcilla_send_header(MORCILLA_STATUS_HEADER, status);
+
+    char count_buf[24];
+    snprintf(count_buf, sizeof(count_buf), "%u", MG(call_count));
+    morcilla_send_header(MORCILLA_CALL_COUNT_HEADER, count_buf);
+
+    morcilla_send_header(MORCILLA_OVERFLOW_HEADER, MG(overflow) ? "true" : "false");
+    morcilla_send_header(MORCILLA_ARG_TRUNCATED_HEADER, MG(arg_truncated) ? "true" : "false");
+    morcilla_send_header(MORCILLA_RESULT_TRUNCATED_HEADER, MG(result_truncated) ? "true" : "false");
+
+    if (MG(correlation)) {
+        morcilla_send_header(MORCILLA_CORRELATION_HEADER, ZSTR_VAL(MG(correlation)));
+    }
 }
 /* }}} */
 
@@ -560,6 +687,11 @@ PHP_RSHUTDOWN_FUNCTION(morcilla)
 {
     morcilla_cleanup_calls();
     zend_hash_destroy(&MG(intercept_targets));
+
+    if (MG(correlation)) {
+        zend_string_release(MG(correlation));
+        MG(correlation) = NULL;
+    }
 
     return SUCCESS;
 }
